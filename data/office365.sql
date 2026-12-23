@@ -4,6 +4,19 @@
 -- Applied out-of-band at deploy (grommunio ships schema via gromox-dbop; this is a
 -- HubMail add-on, so it is applied as an idempotent migration against the admin DB).
 
+-- Per-organization BYO Entra app config (the org's domain admin enters these in admin-web).
+CREATE TABLE IF NOT EXISTS `o365_domain_config` (
+  `domain_id`         INT(10) UNSIGNED NOT NULL,
+  `client_id`         VARCHAR(64) NOT NULL DEFAULT '',
+  `client_secret_enc` VARBINARY(4096) DEFAULT NULL,   -- AES-256-GCM
+  `tenant_id`         VARCHAR(64) NOT NULL DEFAULT '',
+  `scopes`            VARCHAR(1024) NOT NULL DEFAULT '',
+  `enabled`           TINYINT(1) UNSIGNED NOT NULL DEFAULT 0,
+  `updated_at`        TIMESTAMP NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`domain_id`),
+  CONSTRAINT `fk_o365_domcfg_domain` FOREIGN KEY (`domain_id`) REFERENCES `domains` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS `o365_account` (
   `id`                INT(10) UNSIGNED NOT NULL AUTO_INCREMENT,
   `user_id`           INT(10) UNSIGNED NOT NULL,
