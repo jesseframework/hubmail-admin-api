@@ -95,7 +95,7 @@ def _readState(token):
 # ---- service-bridge auth (shared internal token) ----------------------------
 
 def _internalOK():
-    token = (Config.get("office365") or {}).get("internalToken")
+    token = o365._globalConf().get("internalToken")
     return bool(token) and request.headers.get("X-Internal-Token") == token
 
 
