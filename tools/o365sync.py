@@ -36,16 +36,26 @@ MIRROR_ROOT = "Office 365"
 
 # --- token ------------------------------------------------------------------
 
-def _accessToken(acct):
-    """Refresh and return an access token for the account; rotate the stored refresh
-    token. On an auth/consent failure, mark the account 'error' and re-raise."""
+def _appForUser(user):
+    """The org's (per-domain) BYO Entra app creds, or None if the domain isn't configured."""
+    from orm.office365 import O365DomainConfig
+    cfg = O365DomainConfig.query.filter(O365DomainConfig.domainID == user.domainID).first()
+    if cfg is None or not cfg.ready():
+        return None
+    return {"clientID": cfg.clientID, "clientSecret": cfg.getClientSecret(),
+            "tenantID": cfg.tenantID, "scopes": cfg.scopes or None}
+
+
+def _accessToken(acct, app):
+    """Refresh and return an access token using the account's org app; rotate the stored
+    refresh token. On an auth/consent failure, mark the account 'error' and re-raise."""
     from orm import DB
     from tools import office365 as o365
     rt = acct.getRefreshToken()
     if not rt:
         raise o365.O365AuthError("no stored refresh token")
     try:
-        tok = o365.refresh(rt)
+        tok = o365.refresh(app, rt)
     except o365.O365AuthError as ex:
         acct.status = "error"
         acct.lastError = "re-auth required: " + str(ex)[:250]
@@ -127,29 +137,43 @@ def _mapFolders(exmdb, client, acct, graphFolders):
 def _inject(username, mime, targetFolderEID=None, isRead=False):
     """Inject one RFC822 message into the user's store. Returns True on success.
 
-    INTEGRATION POINT: confirm mt2exm's per-folder target + read-flag options against the
-    deployed binary. Until then this delivers to the store's default (Inbox); folder
-    mirroring uses the EIDs from _mapFolders once the mt2exm target flag is wired."""
+    Probed against the live binaries (2026-12-23):
+      * gromox-eml2mt takes a FILE argument (not stdin) and needs `--mail` for RFC822.
+      * gromox-mt2exm `-B <folderID>` places the (unanchored) message into that folder;
+        the folder must already exist (created in _mapFolders via pyexmdb). `-B` takes a
+        numeric/hex folder id, not a display name.
+      * No read/unread flag exists -> synced mail lands unread (Phase-2 refinement).
+    OPEN: verify mt2exm `-B` placement actually PERSISTS into the custom folder (it logs
+    "Created new message" but a CLI message-count read showed 0). If the first live sync
+    shows nothing in webmail, fall back to delivery mode: `gromox-mt2exm -u <user> -D
+    --skip-rules --skip-notif` (proven inbound path; lands in Inbox = merge mode)."""
+    import tempfile
+    tf = None
     try:
-        p1 = subprocess.Popen([EML2MT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE)
+        with tempfile.NamedTemporaryFile(prefix="o365-", suffix=".eml", delete=False) as fh:
+            fh.write(mime if isinstance(mime, (bytes, bytearray)) else mime.encode("utf-8"))
+            tf = fh.name
+        p1 = subprocess.Popen([EML2MT, "--mail", tf], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         mt2exm_cmd = [MT2EXM, "-u", username]
-        # TODO(integration): add mt2exm target-folder (targetFolderEID) + read flag once
-        # confirmed on the live binary (probe `gromox-mt2exm --help`).
-        p2 = subprocess.Popen(mt2exm_cmd, stdin=p1.stdout, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE)
+        if targetFolderEID:
+            mt2exm_cmd += ["-B", str(targetFolderEID)]
+        p2 = subprocess.Popen(mt2exm_cmd, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p1.stdout.close()
-        p1.stdin.write(mime if isinstance(mime, (bytes, bytearray)) else mime.encode())
-        p1.stdin.close()
-        err2 = p2.communicate(timeout=120)[1]
-        p1.wait(timeout=120)
+        err2 = p2.communicate(timeout=180)[1]
+        p1.wait(timeout=180)
         if p2.returncode != 0:
-            logger.warning("mt2exm failed for %s: %s", username, (err2 or b"")[:200])
+            logger.warning("mt2exm failed for %s: %s", username, (err2 or b"")[:300])
             return False
         return True
     except Exception as ex:
         logger.warning("inject failed for %s: %s", username, ex)
         return False
+    finally:
+        if tf:
+            try:
+                os.remove(tf)
+            except OSError:
+                pass
 
 
 # --- per-account sync -------------------------------------------------------
@@ -164,7 +188,13 @@ def syncAccount(acct):
     user = Users.query.filter(Users.ID == acct.userID).first()
     if user is None:
         return
-    access = _accessToken(acct)                       # may raise O365AuthError
+    app = _appForUser(user)                           # the org's BYO Entra app
+    if app is None:
+        acct.status = "error"
+        acct.lastError = "domain Office365 app not configured"
+        DB.session.commit()
+        return
+    access = _accessToken(acct, app)                  # may raise O365AuthError
     graphFolders = o365.listAllFolders(access)
 
     with Service("exmdb") as exmdb:
@@ -217,7 +247,7 @@ def syncOnce():
     from orm import DB
     from orm.office365 import O365Account
     from tools import office365 as o365
-    if not o365.enabled():
+    if not o365.configured():
         logger.info("office365 not configured; nothing to sync")
         return
     accounts = O365Account.query.filter(O365Account.status == "connected").all()

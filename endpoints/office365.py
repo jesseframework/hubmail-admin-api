@@ -1,31 +1,33 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Future Edge Technology Inc (HubMail)
-"""Office365 (Microsoft Graph) mailbox-sync endpoints.
+"""Office365 (Microsoft Graph) mailbox-sync endpoints — multi-tenant (BYO Entra app).
 
-Regular mailbox users cannot obtain an admin-api JWT (userLoginAllowed gates on an admin
-role), so the user-facing flow is driven by the webmail BFF acting as a trusted internal
-service -- the same shared-secret model as the existing core-helper (X-Internal-Token) --
-naming the acting user. Admins use the JWT routes under /domains/... (for admin-web).
+Each customer org's domain admin sets their OWN Entra app (clientID/secret/tenantID) for
+their HubMail domain; every OAuth call resolves the acting user's domain -> that domain's
+app. The redirect URI is a single shared callback on the WEBMAIL domain; the webmail BFF
+receives Microsoft's redirect and POSTs code+state to the /exchange service endpoint here
+(so the client secret stays in admin-api).
 
-Service bridge (webmail BFF; header X-Internal-Token + X-Act-As: <email> or ?user=):
+Admin (domain admin, JWT; for admin-web):
+    GET/PUT /domains/<d>/office365/config          the org's Entra app (secret write-only)
+    POST    /domains/<d>/office365/config/test      validate the creds
+    GET     /domains/<d>/users/<u>/office365         a user's connected accounts
+    DELETE  /domains/<d>/users/<u>/office365/<id>    force-disconnect
+Service bridge (webmail BFF; X-Internal-Token [+ X-Act-As: <email>]):
     GET    /office365/svc/config
     GET    /office365/svc/accounts
-    GET    /office365/svc/oauth/start        -> { authorizeURL }  (open in a popup)
-    PATCH  /office365/svc/accounts/<id>       syncMode / pause|resume
-    DELETE /office365/svc/accounts/<id>       disconnect
-Public (Microsoft redirect URI):
-    GET    /office365/oauth/callback          exchanges code, stores sealed token
-Admin (domain admin, JWT; mirrors the Fetchmail tab):
-    GET    /domains/<domainID>/users/<userID>/office365
-    DELETE /domains/<domainID>/users/<userID>/office365/<id>
+    GET    /office365/svc/oauth/start               -> { authorizeURL }
+    POST   /office365/svc/oauth/exchange            { code, state } -> stores token
+    PATCH  /office365/svc/accounts/<id>
+    DELETE /office365/svc/accounts/<id>
 """
 
 import api
 from api.core import API, secure
 from api.security import checkPermissions
 
-from flask import request, jsonify, Response
+from flask import request, jsonify
 
 import jwt as jwtlib
 from datetime import datetime, timedelta
@@ -37,21 +39,40 @@ from tools.permissions import DomainAdminROPermission, DomainAdminPermission
 _STATE_TTL = timedelta(minutes=10)
 
 
-# ---- feature gating ---------------------------------------------------------
+# ---- per-domain app resolution ----------------------------------------------
 
-def _enabledForDomain(domainName):
-    """admin enables the feature per domain via config `office365.enabledDomains`
-    (a list of domain names, or ['*'] for all). Default when unset: all."""
-    if not o365.enabled():
-        return False
-    allow = (Config.get("office365") or {}).get("enabledDomains")
-    if not allow or "*" in allow:
-        return True
-    return domainName in allow
+def _cfgRow(domainID, create=False):
+    from orm import DB
+    from orm.office365 import O365DomainConfig
+    cfg = O365DomainConfig.query.filter(O365DomainConfig.domainID == domainID).first()
+    if cfg is None and create:
+        cfg = O365DomainConfig(domainID=domainID)
+        DB.session.add(cfg)
+    return cfg
 
 
-def _callerDomain(user):
-    return user.username.split("@", 1)[1] if "@" in user.username else ""
+def _appFromRow(cfg):
+    if cfg is None:
+        return None
+    return {"clientID": cfg.clientID, "clientSecret": cfg.getClientSecret(),
+            "tenantID": cfg.tenantID, "scopes": cfg.scopes or None}
+
+
+def _appForDomain(domainID):
+    """The ready app for a domain, or None if not configured/enabled."""
+    cfg = _cfgRow(domainID)
+    if cfg is None or not cfg.ready():
+        return None
+    return _appFromRow(cfg)
+
+
+def _cfgView(cfg, domainID):
+    if cfg is None:
+        return {"domainID": domainID, "clientID": "", "tenantID": "", "scopes": "",
+                "enabled": False, "hasSecret": False, "ready": False}
+    return {"domainID": domainID, "clientID": cfg.clientID or "", "tenantID": cfg.tenantID or "",
+            "scopes": cfg.scopes or "", "enabled": bool(cfg.enabled), "hasSecret": cfg.hasSecret,
+            "ready": cfg.ready()}
 
 
 # ---- OAuth state (signed with the API's existing RSA keypair) ---------------
@@ -71,34 +92,15 @@ def _readState(token):
     return int(claims["sub"])
 
 
-def _tenantFromIdToken(idToken):
-    if not idToken:
-        return ""
-    try:
-        return jwtlib.decode(idToken, options={"verify_signature": False}).get("tid", "") or ""
-    except Exception:
-        return ""
+# ---- service-bridge auth (shared internal token) ----------------------------
 
+def _internalOK():
+    token = (Config.get("office365") or {}).get("internalToken")
+    return bool(token) and request.headers.get("X-Internal-Token") == token
 
-def _popupHTML(ok, message):
-    status = "connected" if ok else "error"
-    webmail = (Config.get("office365") or {}).get("webmailURL", "")
-    body = ("""<!doctype html><meta charset="utf-8"><title>Office365</title>
-<body style="font-family:system-ui;padding:2rem;text-align:center">
-<p>{msg}</p><p>You can close this window.</p>
-<script>try{{if(window.opener){{window.opener.postMessage({{source:"hubmail-o365",status:"{st}"}},"*");}}}}catch(e){{}}
-setTimeout(function(){{ {redir} window.close(); }}, 800);</script></body>""").format(
-        msg=message, st=status,
-        redir=("window.location='%s';" % (webmail + "/#settings=accounts")) if (webmail and not ok) else "")
-    return Response(body, mimetype="text/html")
-
-
-# ---- service bridge (authenticated by the shared internal token) ------------
 
 def _svcUser():
-    """Validate an internal service call and return the named acting user, or None."""
-    token = (Config.get("office365") or {}).get("internalToken")
-    if not token or request.headers.get("X-Internal-Token") != token:
+    if not _internalOK():
         return None
     email = request.headers.get("X-Act-As") or request.args.get("user")
     if not email:
@@ -107,13 +109,108 @@ def _svcUser():
     return Users.query.filter(Users.username == email).first()
 
 
+def _upsertAccount(user, tok):
+    """Store/refresh the connected account from a token response. Returns (upn, error)."""
+    from orm import DB
+    from orm.office365 import O365Account
+    refresh = tok.get("refresh_token")
+    if not refresh:
+        return None, "Microsoft did not grant offline access. Ask your IT admin to approve the app."
+    try:
+        prof = o365.me(tok["access_token"])
+        upn = prof.get("userPrincipalName") or prof.get("mail") or user.username
+    except o365.O365Error:
+        upn = user.username
+    acct = O365Account.query.filter(O365Account.userID == user.ID, O365Account.upn == upn).first()
+    if acct is None:
+        acct = O365Account(userID=user.ID, upn=upn)
+        DB.session.add(acct)
+    acct.tenantID = tok.get("tid") or acct.tenantID or ""
+    acct.tokenScope = tok.get("scope", "")
+    acct.status = "connected"
+    acct.lastError = None
+    acct.setRefreshToken(refresh)
+    DB.session.commit()
+    return upn, None
+
+
+# ---- admin (domain admin, JWT) — the org's Entra app config -----------------
+
+@API.route(api.BaseRoute+"/domains/<int:domainID>/office365/config", methods=["GET", "PUT"])
+@secure(requireDB=True, authLevel="user")
+def o365DomainConfig(domainID):
+    from orm import DB
+    if request.method == "GET":
+        checkPermissions(DomainAdminROPermission(domainID))
+        return jsonify(_cfgView(_cfgRow(domainID), domainID))
+    checkPermissions(DomainAdminPermission(domainID))
+    data = request.get_json(silent=True) or {}
+    cfg = _cfgRow(domainID, create=True)
+    if "clientID" in data:
+        cfg.clientID = (data.get("clientID") or "").strip()
+    if "tenantID" in data:
+        cfg.tenantID = (data.get("tenantID") or "").strip()
+    if "scopes" in data:
+        cfg.scopes = (data.get("scopes") or "").strip()
+    if "enabled" in data:
+        cfg.enabled = 1 if data.get("enabled") else 0
+    if data.get("clientSecret"):                      # write-only; empty/absent keeps the stored one
+        cfg.setClientSecret(data["clientSecret"].strip())
+    DB.session.commit()
+    return jsonify(_cfgView(cfg, domainID))
+
+
+@API.route(api.BaseRoute+"/domains/<int:domainID>/office365/config/test", methods=["POST"])
+@secure(requireDB=True, authLevel="user")
+def o365DomainConfigTest(domainID):
+    checkPermissions(DomainAdminPermission(domainID))
+    app = _appFromRow(_cfgRow(domainID))
+    if not app or not (app.get("clientID") and app.get("clientSecret") and app.get("tenantID")):
+        return jsonify(ok=False, message="Enter clientID, clientSecret and tenantID first."), 200
+    if not o365.configured():
+        return jsonify(ok=False, message="Platform redirect URI is not configured."), 200
+    try:
+        o365.testApp(app)
+        return jsonify(ok=True, message="Credentials accepted by Microsoft.")
+    except o365.O365AuthError as ex:
+        return jsonify(ok=False, message="Rejected by Microsoft: " + str(ex)[:200]), 200
+    except o365.O365Error as ex:
+        return jsonify(ok=False, message=str(ex)[:200]), 200
+
+
+@API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/office365", methods=["GET"])
+@secure(requireDB=True)
+def o365AdminList(domainID, userID):
+    checkPermissions(DomainAdminROPermission(domainID))
+    from orm.office365 import O365Account
+    accts = O365Account.query.filter(O365Account.userID == userID).all()
+    return jsonify(data=[a.fulldesc() for a in accts])
+
+
+@API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/office365/<int:accountID>", methods=["DELETE"])
+@secure(requireDB=True)
+def o365AdminDelete(domainID, userID, accountID):
+    checkPermissions(DomainAdminPermission(domainID))
+    from orm import DB
+    from orm.office365 import O365Account
+    acct = O365Account.query.filter(O365Account.ID == accountID, O365Account.userID == userID).first()
+    if acct is None:
+        return jsonify(message="Account not found"), 404
+    DB.session.delete(acct)
+    DB.session.commit()
+    return jsonify(message="disconnected"), 200
+
+
+# ---- service bridge (webmail BFF) -------------------------------------------
+
 @API.route(api.BaseRoute+"/office365/svc/config", methods=["GET"])
 @secure(requireDB=True, requireAuth=False)
 def o365SvcConfig():
     user = _svcUser()
     if user is None:
         return jsonify(message="unauthorized"), 401
-    return jsonify(enabled=_enabledForDomain(_callerDomain(user)), scopes=o365.scopes())
+    enabled = o365.configured() and _appForDomain(user.domainID) is not None
+    return jsonify(enabled=enabled)
 
 
 @API.route(api.BaseRoute+"/office365/svc/accounts", methods=["GET"])
@@ -133,13 +230,44 @@ def o365SvcStart():
     user = _svcUser()
     if user is None:
         return jsonify(message="unauthorized"), 401
-    if not _enabledForDomain(_callerDomain(user)):
-        return jsonify(message="Office365 sync is not enabled for this domain"), 403
+    app = _appForDomain(user.domainID)
+    if app is None:
+        return jsonify(message="Office365 sync is not set up for this domain"), 403
     try:
-        url = o365.authorizeURL(_mkState(user.ID), loginHint=user.username)
+        url = o365.authorizeURL(app, _mkState(user.ID), loginHint=user.username)
     except o365.O365NotConfigured as err:
         return jsonify(message=str(err)), 503
     return jsonify(authorizeURL=url)
+
+
+@API.route(api.BaseRoute+"/office365/svc/oauth/exchange", methods=["POST"])
+@secure(requireDB=True, requireAuth=False)
+def o365SvcExchange():
+    if not _internalOK():
+        return jsonify(ok=False, message="unauthorized"), 401
+    data = request.get_json(silent=True) or {}
+    code, state = data.get("code"), data.get("state")
+    if not code or not state:
+        return jsonify(ok=False, message="Missing authorization response."), 200
+    try:
+        userID = _readState(state)
+    except Exception:
+        return jsonify(ok=False, message="This sign-in link has expired. Please try again."), 200
+    from orm.users import Users
+    user = Users.query.filter(Users.ID == userID).first()
+    if user is None:
+        return jsonify(ok=False, message="Account not found."), 200
+    app = _appForDomain(user.domainID)
+    if app is None:
+        return jsonify(ok=False, message="Office365 sync is not set up for this domain."), 200
+    try:
+        tok = o365.exchangeCode(app, code)
+    except o365.O365Error as ex:
+        return jsonify(ok=False, message="Could not complete sign-in: " + str(ex)[:200]), 200
+    upn, err = _upsertAccount(user, tok)
+    if err:
+        return jsonify(ok=False, message=err), 200
+    return jsonify(ok=True, upn=upn)
 
 
 @API.route(api.BaseRoute+"/office365/svc/accounts/<int:accountID>", methods=["PATCH", "DELETE"])
@@ -166,75 +294,3 @@ def o365SvcAccount(accountID):
             acct.lastError = None
     DB.session.commit()
     return jsonify(acct.fulldesc())
-
-
-# ---- public: Microsoft redirect URI -----------------------------------------
-
-@API.route(api.BaseRoute+"/office365/oauth/callback", methods=["GET"])
-@secure(requireDB=True, requireAuth=False)
-def o365OauthCallback():
-    from orm import DB
-    from orm.office365 import O365Account
-    from orm.users import Users
-    err = request.args.get("error")
-    if err:
-        return _popupHTML(False, "Microsoft sign-in was cancelled or denied ({}).".format(
-            (request.args.get("error_description") or err)[:200]))
-    code, state = request.args.get("code"), request.args.get("state")
-    if not code or not state:
-        return _popupHTML(False, "Missing authorization response.")
-    try:
-        userID = _readState(state)
-    except Exception:
-        return _popupHTML(False, "This sign-in link has expired. Please try connecting again.")
-    user = Users.query.filter(Users.ID == userID).first()
-    if user is None:
-        return _popupHTML(False, "Account not found.")
-    try:
-        tok = o365.exchangeCode(code)
-    except o365.O365Error as ex:
-        return _popupHTML(False, "Could not complete sign-in: {}".format(str(ex)[:200]))
-    refresh = tok.get("refresh_token")
-    if not refresh:
-        return _popupHTML(False, "Microsoft did not grant offline access. Ask your IT admin to approve the app.")
-    try:
-        prof = o365.me(tok["access_token"])
-        upn = prof.get("userPrincipalName") or prof.get("mail") or user.username
-    except o365.O365Error:
-        upn = user.username
-    acct = O365Account.query.filter(O365Account.userID == userID, O365Account.upn == upn).first()
-    if acct is None:
-        acct = O365Account(userID=userID, upn=upn)
-        DB.session.add(acct)
-    acct.tenantID = _tenantFromIdToken(tok.get("id_token"))
-    acct.tokenScope = tok.get("scope", "")
-    acct.status = "connected"
-    acct.lastError = None
-    acct.setRefreshToken(refresh)
-    DB.session.commit()
-    return _popupHTML(True, "Your Office365 mailbox ({}) is now connected to HubMail.".format(upn))
-
-
-# ---- admin (domain admin, JWT; for admin-web) -------------------------------
-
-@API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/office365", methods=["GET"])
-@secure(requireDB=True)
-def o365AdminList(domainID, userID):
-    checkPermissions(DomainAdminROPermission(domainID))
-    from orm.office365 import O365Account
-    accts = O365Account.query.filter(O365Account.userID == userID).all()
-    return jsonify(data=[a.fulldesc() for a in accts])
-
-
-@API.route(api.BaseRoute+"/domains/<int:domainID>/users/<int:userID>/office365/<int:accountID>", methods=["DELETE"])
-@secure(requireDB=True)
-def o365AdminDelete(domainID, userID, accountID):
-    checkPermissions(DomainAdminPermission(domainID))
-    from orm import DB
-    from orm.office365 import O365Account
-    acct = O365Account.query.filter(O365Account.ID == accountID, O365Account.userID == userID).first()
-    if acct is None:
-        return jsonify(message="Account not found"), 404
-    DB.session.delete(acct)
-    DB.session.commit()
-    return jsonify(message="disconnected"), 200

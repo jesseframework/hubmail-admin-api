@@ -10,11 +10,11 @@ stored AES-256-GCM encrypted (see tools.aesgcm) -- never plaintext, never serial
 
 from . import DB
 from .users import Users
-from tools.DataModel import DataModel, Id, Text, Date
+from tools.DataModel import DataModel, Id, Text, Bool, Date
 from tools import aesgcm
 
 from sqlalchemy import Column, ForeignKey, func, UniqueConstraint
-from sqlalchemy.dialects.mysql import CHAR, ENUM, INTEGER, TEXT, TIMESTAMP, VARBINARY, VARCHAR
+from sqlalchemy.dialects.mysql import CHAR, ENUM, INTEGER, TEXT, TIMESTAMP, TINYINT, VARBINARY, VARCHAR
 from sqlalchemy.orm import relationship
 
 
@@ -97,3 +97,40 @@ class O365Ledger(DB.Base):
     def hashID(graphMessageID):
         import hashlib
         return hashlib.sha256(graphMessageID.encode("utf-8")).hexdigest()
+
+
+class O365DomainConfig(DataModel, DB.Base):
+    """Per-organization (per-HubMail-domain) BYO Entra app. The org's domain admin enters
+    their own clientID/clientSecret/tenantID in admin-web; each org's O365 sync runs against
+    their own single-tenant Entra app. The client secret is AES-GCM encrypted and never
+    returned by the API (only `hasSecret`)."""
+    __tablename__ = "o365_domain_config"
+
+    domainID = Column("domain_id", INTEGER(10, unsigned=True),
+                      ForeignKey("domains.id", ondelete="cascade"), primary_key=True)
+    clientID = Column("client_id", VARCHAR(64), nullable=False, server_default="")
+    clientSecretEnc = Column("client_secret_enc", VARBINARY(4096), nullable=True)
+    tenantID = Column("tenant_id", VARCHAR(64), nullable=False, server_default="")
+    scopes = Column("scopes", VARCHAR(1024), nullable=False, server_default="")
+    enabled = Column("enabled", TINYINT(1, unsigned=True), nullable=False, server_default="0")
+    updatedAt = Column("updated_at", TIMESTAMP, nullable=False, server_default="current_timestamp()",
+                       onupdate=func.current_timestamp())
+
+    _dictmapping_ = ((Id("domainID"), Text("clientID", flags="patch"),
+                      Text("tenantID", flags="patch"),
+                      Text("scopes", flags="patch"),
+                      Bool("enabled", flags="patch"),
+                      Date("updatedAt", time=True)),)
+
+    def setClientSecret(self, secret):
+        self.clientSecretEnc = aesgcm.seal(secret) if secret else None
+
+    def getClientSecret(self):
+        return aesgcm.unseal(self.clientSecretEnc) if self.clientSecretEnc else None
+
+    @property
+    def hasSecret(self):
+        return self.clientSecretEnc is not None
+
+    def ready(self):
+        return bool(self.enabled and self.clientID and self.clientSecretEnc is not None and self.tenantID)
