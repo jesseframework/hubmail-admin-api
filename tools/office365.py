@@ -18,6 +18,7 @@ Global config section `office365`:
 Per-domain Entra app creds live in the `o365_domain_config` table (orm.office365).
 """
 
+import os
 from urllib.parse import urlencode
 
 import requests
@@ -49,7 +50,23 @@ class O365Throttled(O365Error):
 
 
 def _globalConf():
-    return Config.get("office365") or {}
+    """Platform-global settings. The Config section `office365` wins; otherwise fall back to
+    env, so the deployment can drive everything from Infisical -> hubmail-secrets -> envFrom
+    with no conf.d file (matches tools.aesgcm's O365_TOKEN_KEY fallback)."""
+    conf = dict(Config.get("office365") or {})
+    envmap = {
+        "redirectURI": "O365_REDIRECT_URI",
+        "tokenKey": "O365_TOKEN_KEY",
+        "internalToken": "O365_INTERNAL_TOKEN",
+        "scopes": "O365_SCOPES",
+        "webmailURL": "O365_WEBMAIL_URL",
+    }
+    for key, env in envmap.items():
+        if not conf.get(key):
+            val = os.environ.get(env)
+            if val:
+                conf[key] = val
+    return conf
 
 
 def configured():

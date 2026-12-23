@@ -5072,6 +5072,234 @@ paths:
                           type: string
                           description: Language name
 
+  # ---- HubMail Office365 mailbox sync (multi-tenant BYO Entra app) ----
+  /domains/{domainID}/office365/config:
+    get:
+      summary: Get the domain's Office365 (Entra app) sync config
+      operationId: getDomainOffice365Config
+      tags: [Office365]
+      security:
+        - JWTCookie: []
+      parameters:
+        - $ref: '#/components/parameters/domainID'
+      responses:
+        '200':
+          description: The domain's Office365 config (client secret is never returned)
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          description: Authentication failed
+        '403':
+          description: Insufficient permissions
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+    put:
+      summary: Set the domain's Office365 (Entra app) sync config
+      operationId: setDomainOffice365Config
+      tags: [Office365]
+      security:
+        - JWTCookie: []
+      parameters:
+        - $ref: '#/components/parameters/domainID'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Config updated
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          description: Authentication failed
+        '403':
+          description: Insufficient permissions
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+  /domains/{domainID}/office365/config/test:
+    post:
+      summary: Validate the domain's Office365 app credentials against Microsoft
+      operationId: testDomainOffice365Config
+      tags: [Office365]
+      security:
+        - JWTCookie: []
+      parameters:
+        - $ref: '#/components/parameters/domainID'
+      responses:
+        '200':
+          description: Test result
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          description: Authentication failed
+        '403':
+          description: Insufficient permissions
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+  /domains/{domainID}/users/{userID}/office365:
+    get:
+      summary: List a user's connected Office365 accounts
+      operationId: getUserOffice365
+      tags: [Office365]
+      security:
+        - JWTCookie: []
+      parameters:
+        - $ref: '#/components/parameters/domainID'
+        - $ref: '#/components/parameters/userID'
+      responses:
+        '200':
+          description: The user's connected accounts
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          description: Authentication failed
+        '403':
+          description: Insufficient permissions
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+  /domains/{domainID}/users/{userID}/office365/{accountID}:
+    delete:
+      summary: Disconnect a user's Office365 account
+      operationId: deleteUserOffice365
+      tags: [Office365]
+      security:
+        - JWTCookie: []
+      parameters:
+        - $ref: '#/components/parameters/domainID'
+        - $ref: '#/components/parameters/userID'
+        - name: accountID
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Account disconnected
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '401':
+          description: Authentication failed
+        '403':
+          description: Insufficient permissions
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+  /office365/svc/config:
+    get:
+      summary: (Internal) Office365 global config for the webmail BFF
+      operationId: svcOffice365Config
+      tags: [Office365]
+      responses:
+        '200':
+          description: Global config view
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+  /office365/svc/accounts:
+    get:
+      summary: (Internal) List the acting user's Office365 accounts
+      operationId: svcOffice365Accounts
+      tags: [Office365]
+      responses:
+        '200':
+          description: The acting user's accounts
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+  /office365/svc/oauth/start:
+    get:
+      summary: (Internal) Begin the Office365 OAuth connect for the acting user
+      operationId: svcOffice365OAuthStart
+      tags: [Office365]
+      responses:
+        '200':
+          description: Authorize URL
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+  /office365/svc/oauth/exchange:
+    post:
+      summary: (Internal) Exchange the OAuth code and store the account
+      operationId: svcOffice365OAuthExchange
+      tags: [Office365]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Exchange result
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+  /office365/svc/accounts/{accountID}:
+    patch:
+      summary: (Internal) Update an Office365 account (e.g. pause/resume)
+      operationId: svcOffice365AccountPatch
+      tags: [Office365]
+      parameters:
+        - name: accountID
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Account updated
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+    delete:
+      summary: (Internal) Disconnect an Office365 account
+      operationId: svcOffice365AccountDelete
+      tags: [Office365]
+      parameters:
+        - name: accountID
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Account disconnected
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
+
 components:
   securitySchemes:
     JWTCookie:
