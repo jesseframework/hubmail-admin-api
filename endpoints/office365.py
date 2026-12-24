@@ -81,7 +81,9 @@ def _cfgView(cfg, domainID):
 def _mkState(userID):
     from api.security import jwtPrivkey
     now = datetime.utcnow()
-    return jwtlib.encode({"sub": int(userID), "typ": "o365_oauth", "iat": now, "exp": now + _STATE_TTL},
+    # PyJWT >= 2.10 enforces RFC 7519: "sub" MUST be a string, else decode() raises
+    # InvalidSubjectError. _readState() casts it back to int.
+    return jwtlib.encode({"sub": str(int(userID)), "typ": "o365_oauth", "iat": now, "exp": now + _STATE_TTL},
                          jwtPrivkey, "RS256")
 
 
