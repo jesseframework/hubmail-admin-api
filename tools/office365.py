@@ -148,10 +148,12 @@ def testApp(app):
 
 # ---- Graph (take an access token; app-independent) --------------------------
 
-def _graph(accessToken, path=None, absolute=None, params=None, raw=False):
+def _graph(accessToken, path=None, absolute=None, params=None, raw=False, headers=None):
     url = absolute or (GRAPH + path)
-    r = requests.get(url, headers={"Authorization": "Bearer " + accessToken, "Accept": "application/json"},
-                     params=params, timeout=_TIMEOUT)
+    h = {"Authorization": "Bearer " + accessToken, "Accept": "application/json"}
+    if headers:
+        h.update(headers)
+    r = requests.get(url, headers=h, params=params, timeout=_TIMEOUT)
     if r.status_code == 401:
         raise O365AuthError("graph 401 on " + (path or url))
     if r.status_code in (429, 503):
@@ -176,14 +178,20 @@ def listAllFolders(accessToken):
     return [f for f in out if "@removed" not in f and f.get("id")]
 
 
-def iterMessageDelta(accessToken, folderID, deltaLink=None):
-    if deltaLink:
-        url = deltaLink
-    else:
-        url = (GRAPH + "/me/mailFolders/{}/messages/delta"
-               "?$select=id,isRead,internetMessageId&$top=50".format(folderID))
+def iterMessageDelta(accessToken, folderID, deltaLink=None, pageSize=100):
+    """Yield (changes, removed, deltaLink) pages for a folder's message delta.
+
+    IMPORTANT: do NOT put `$top` on a message-delta query. Graph treats `$top` on delta as a
+    hard CAP on the sync window -- it returns that many items then a `@odata.deltaLink` (a
+    'you're caught up' cursor), so a `$top=50` sync of a 100k-message folder imported 50 and
+    declared done (proven live 2026-12-24). Page size is set with `Prefer: odata.maxpagesize`
+    instead; Graph then pages the WHOLE folder via `@odata.nextLink` before the real end
+    deltaLink. The Prefer header is harmless on nextLink/deltaLink follow-ups."""
+    hdr = {"Prefer": "odata.maxpagesize={}".format(int(pageSize))}
+    url = deltaLink or (GRAPH + "/me/mailFolders/{}/messages/delta"
+                        "?$select=id,isRead,internetMessageId".format(folderID))
     while url:
-        page = _graph(accessToken, absolute=url)
+        page = _graph(accessToken, absolute=url, headers=hdr)
         changes, removed = [], []
         for it in page.get("value", []):
             (removed if "@removed" in it else changes).append(it.get("id") if "@removed" in it else it)

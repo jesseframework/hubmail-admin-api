@@ -6,10 +6,13 @@
 Per connected account, every pass:
   1. refresh the OAuth access token (rotate + re-seal the refresh token)
   2. enumerate Graph mail folders -> mirror them under an "Office 365" folder (pyexmdb)
-  3. per folder, Graph delta -> new/changed message ids not in the ledger
-  4. download each message's MIME ($value) -> inject into the mapped local folder
-     via `gromox-eml2mt | gromox-mt2exm` (the proven PST-import pipeline)
-  5. record ledger + persist delta cursors + lastSyncAt
+  3. per folder, Graph delta -> message ids not already in the ledger (full folder, paged via
+     @odata.nextLink -- NEVER $top, which caps a delta at ~one page; see iterMessageDelta)
+  4. download each message's MIME ($value) CONCURRENTLY, then inject in batches of one
+     `gromox-eml2mt | gromox-mt2exm` run (the proven PST-import pipeline); a large mailbox's
+     first sync is 100k+ messages, so batching + concurrency keeps the backfill to hours
+  5. record ledger PER BATCH (so an interrupted backfill resumes without duplicating) +
+     persist delta cursors + lastSyncAt
 
 Run one pass:   python3 -m tools.o365sync --once
 Run as daemon:  python3 -m tools.o365sync --loop --interval 300
@@ -44,6 +47,14 @@ _GXMT_OBJ_MESSAGE = 5            # MAPI_MESSAGE frame objtype
 _PR_MESSAGE_FLAGS = 0x0E070003  # PT_LONG
 _MSGFLAG_READ = 0x1
 _MSGFLAG_UNMODIFIED = 0x2
+
+# Backfill tuning (a full first sync of a large mailbox can be 100k+ messages, so we fetch
+# MIME concurrently and inject in batches of one eml2mt|mt2exm run; the idempotency ledger is
+# committed per batch so an interrupted backfill resumes without re-injecting duplicates).
+_BATCH = int(os.environ.get("O365_BATCH", "100"))               # messages per eml2mt|mt2exm run
+_MIME_CONC = int(os.environ.get("O365_MIME_CONCURRENCY", "8"))  # concurrent Graph $value fetches
+_DELTA_PAGE = int(os.environ.get("O365_DELTA_PAGESIZE", "100")) # Graph delta maxpagesize
+_TOKEN_MAX_AGE = int(os.environ.get("O365_TOKEN_MAX_AGE", "2400"))  # refresh access token after Ns
 
 
 # --- token ------------------------------------------------------------------
@@ -201,6 +212,64 @@ def _patchReadFlag(mt):
     return mt
 
 
+def _countMessageFrames(mt):
+    """Count top-level MAPI_MESSAGE frames in a GXMT archive (one per eml2mt --mail input).
+    Returns -1 if the stream isn't a recognised GXMT0005 archive."""
+    try:
+        if mt[:8] != _GXMT_MAGIC:
+            return -1
+        o = 8 + 1 + 1
+        fm = int.from_bytes(mt[o:o+8], "little"); o += 8 + fm
+        npz = int.from_bytes(mt[o:o+8], "little"); o += 8 + npz
+        n = 0
+        while o + 8 <= len(mt):
+            osz = int.from_bytes(mt[o:o+8], "little")
+            if int.from_bytes(mt[o+8:o+12], "little") == _GXMT_OBJ_MESSAGE:
+                n += 1
+            o += 8 + osz
+        return n
+    except Exception:
+        return -1
+
+
+def _patchReadFlags(mt, isReads):
+    """Batch variant of _patchReadFlag: for a multi-message GXMT archive (one frame per
+    eml2mt --mail input, in argument order), splice PR_MESSAGE_FLAGS|MSGFLAG_READ into every
+    MESSAGE frame whose corresponding isReads[i] is True. isReads is aligned to the MESSAGE
+    frames in stream order. Returns the archive unchanged (import unread) if it isn't a
+    recognised GXMT0005 stream or nothing is marked read."""
+    try:
+        if mt[:8] != _GXMT_MAGIC or not any(isReads):
+            return mt
+        o = 8 + 1 + 1
+        fm = int.from_bytes(mt[o:o+8], "little"); o += 8 + fm
+        npz = int.from_bytes(mt[o:o+8], "little"); o += 8 + npz
+        out = bytearray(mt[:o])                       # header (magic, maps) unchanged
+        pv = (_PR_MESSAGE_FLAGS.to_bytes(4, "little")
+              + (_MSGFLAG_READ | _MSGFLAG_UNMODIFIED).to_bytes(4, "little"))
+        fi = 0
+        while o + 8 <= len(mt):
+            osz = int.from_bytes(mt[o:o+8], "little")
+            body = mt[o+8:o+8+osz]
+            if int.from_bytes(body[0:4], "little") == _GXMT_OBJ_MESSAGE:
+                want = fi < len(isReads) and isReads[fi]
+                fi += 1
+                if want:
+                    pc = 4 + 8 + 4 + 8                 # objtype, nid, parent_type, parent_fid
+                    propcount = int.from_bytes(body[pc:pc+2], "little")
+                    newbody = (body[:pc] + (propcount + 1).to_bytes(2, "little")
+                               + pv + body[pc+2:])
+                    out += len(newbody).to_bytes(8, "little") + newbody
+                    o += 8 + osz
+                    continue
+            out += mt[o:o+8+osz]
+            o += 8 + osz
+        return bytes(out)
+    except Exception as ex:
+        logger.warning("read-flag patch (batch) skipped: %s", ex)
+        return mt
+
+
 def _inject(username, mime, folderValue=None, isRead=False):
     """Inject one RFC822 message into the user's store. Returns True on success.
 
@@ -247,6 +316,122 @@ def _inject(username, mime, folderValue=None, isRead=False):
                 pass
 
 
+def _injectBatch(username, items, folderValue):
+    """Inject a batch of messages (ALL into the same folder) in ONE eml2mt|mt2exm run.
+    items = list of (mime, isRead). Returns (ok, count). Returns (False, 0) on any tool
+    failure OR a frame-count mismatch, so the caller can fall back to per-message injection
+    (which keeps the ledger honest and read-state correct even if a batch is malformed)."""
+    import tempfile
+    if not items:
+        return True, 0
+    paths = []
+    try:
+        for mime, _ in items:
+            with tempfile.NamedTemporaryFile(prefix="o365b-", suffix=".eml", delete=False) as fh:
+                fh.write(mime if isinstance(mime, (bytes, bytearray)) else mime.encode("utf-8"))
+                paths.append(fh.name)
+        cmd = [EML2MT]
+        for p in paths:
+            cmd += ["--mail", p]
+        try:
+            mt = subprocess.check_output(cmd, stderr=subprocess.PIPE, timeout=600)
+        except subprocess.CalledProcessError as ex:
+            logger.warning("eml2mt(batch=%d) failed: %s", len(items), (ex.stderr or b"")[:300])
+            return False, 0
+        if not mt:
+            return False, 0
+        nframes = _countMessageFrames(mt)
+        if nframes != len(items):
+            logger.warning("eml2mt(batch) frame mismatch %d != %d; per-message fallback",
+                           nframes, len(items))
+            return False, 0
+        mt = _patchReadFlags(mt, [bool(r) for _, r in items])
+        cmd = [MT2EXM, "-u", username, "-B", str(folderValue)]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err = p.communicate(mt, timeout=900)[1]
+        if p.returncode != 0:
+            logger.warning("mt2exm(batch=%d) failed: %s", len(items), (err or b"")[:300])
+            return False, 0
+        return True, len(items)
+    except Exception as ex:
+        logger.warning("inject batch failed: %s", ex)
+        return False, 0
+    finally:
+        for p in paths:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+def _freshAccess(acct, app, tok, force=False):
+    """Return a current access token, refreshing (and re-sealing the rotated refresh token)
+    when the cached one is older than _TOKEN_MAX_AGE. A full backfill runs for hours, well
+    past the ~1h access-token lifetime, so we refresh at folder/page boundaries."""
+    if force or (time.time() - tok["ts"] > _TOKEN_MAX_AGE):
+        tok["access"] = _accessToken(acct, app)
+        tok["ts"] = time.time()
+    return tok["access"]
+
+
+def _fetchMimes(access, items, conc):
+    """items = list of (mid, isRead). Fetch each message's MIME ($value) concurrently.
+    Returns [(mid, isRead, mime)] for successes in input order; transient failures are dropped
+    (retried next pass -- they stay out of the ledger). Honors Retry-After on throttling.
+    Re-raises O365AuthError so the caller can refresh the token and retry the page."""
+    from concurrent.futures import ThreadPoolExecutor
+    from tools import office365 as o365
+
+    def one(it):
+        mid, isRead = it
+        delay = 0
+        for _ in range(5):
+            if delay:
+                time.sleep(min(delay, 120))
+            try:
+                return (mid, isRead, o365.messageMime(access, mid))
+            except o365.O365AuthError:
+                raise
+            except o365.O365Throttled as t:
+                delay = max(getattr(t, "retryAfter", 10), 5)
+            except o365.O365Error as ex:
+                logger.warning("fetch MIME %s failed: %s", mid, ex)
+                return None
+        logger.warning("fetch MIME %s: throttled out", mid)
+        return None
+
+    out = []
+    with ThreadPoolExecutor(max_workers=max(1, conc)) as pool:
+        for r in pool.map(one, items):
+            if r is not None:
+                out.append(r)
+    return out
+
+
+def _flushBatch(DB, Ledger, acct, username, batch, folderValue, seen):
+    """Inject `batch` [(mid, isRead, mime)] into folderValue, ledger the successes, commit.
+    Tries one batched eml2mt|mt2exm run first; on failure falls back per-message to isolate
+    bad messages. Commits the ledger here (incrementally) so an interrupted backfill resumes
+    without duplicating. Returns the count injected."""
+    if not batch:
+        return 0
+    ok, _ = _injectBatch(username, [(mime, isRead) for (_, isRead, mime) in batch], folderValue)
+    done = 0
+    if ok:
+        for (mid, _, _) in batch:
+            DB.session.add(Ledger(accountID=acct.ID, msgHash=Ledger.hashID(mid), graphMessageID=mid))
+        done = len(batch)
+    else:
+        for (mid, isRead, mime) in batch:
+            if _inject(username, mime, folderValue=folderValue, isRead=isRead):
+                DB.session.add(Ledger(accountID=acct.ID, msgHash=Ledger.hashID(mid), graphMessageID=mid))
+                done += 1
+            else:
+                seen.discard(Ledger.hashID(mid))   # let a failed message retry next pass
+    DB.session.commit()
+    return done
+
+
 # --- per-account sync -------------------------------------------------------
 
 def syncAccount(acct):
@@ -265,7 +450,8 @@ def syncAccount(acct):
         acct.lastError = "domain Office365 app not configured"
         DB.session.commit()
         return
-    access = _accessToken(acct, app)                  # may raise O365AuthError
+    tok = {"access": _accessToken(acct, app), "ts": time.time()}   # may raise O365AuthError
+    access = tok["access"]
     graphFolders = o365.listAllFolders(access)
 
     with Service("exmdb") as exmdb:
@@ -273,28 +459,44 @@ def syncAccount(acct):
         client.accountID = user.ID        # _BoundClient needs this (createFolder domain arg)
         localEID = _mapFolders(exmdb, client, acct, graphFolders)
 
+    # Load this account's ledger hashes once (in-memory dedup) instead of a SELECT per message
+    # -- a full backfill enumerates 100k+ ids and most are already-synced on later passes.
+    seen = set(h for (h,) in DB.session.query(O365Ledger.msgHash)
+               .filter(O365Ledger.accountID == acct.ID).all())
+
     total = 0
     for gid, leid in localEID.items():
+        folderValue = _folderBArg(leid)
         frow = O365Folder.query.filter(O365Folder.accountID == acct.ID,
                                        O365Folder.graphFolderID == gid).first()
         delta = frow.deltaLink if frow else None
         finalDelta = None
-        for changes, removed, final in o365.iterMessageDelta(access, gid, delta):
+        pending = []                                  # [(mid, isRead, mime)] awaiting a batch
+        for changes, removed, final in o365.iterMessageDelta(access, gid, delta,
+                                                             pageSize=_DELTA_PAGE):
+            access = _freshAccess(acct, app, tok)     # keep the token alive across a long drain
+            new = []
             for ch in changes:
                 mid = ch["id"]
                 h = O365Ledger.hashID(mid)
-                if O365Ledger.query.get((acct.ID, h)) is not None:
+                if h in seen:
                     continue
+                seen.add(h)                           # claim it now so we don't double-fetch
+                new.append((mid, bool(ch.get("isRead"))))
+            if new:
                 try:
-                    mime = o365.messageMime(access, mid)
-                except o365.O365Error as ex:
-                    logger.warning("fetch MIME %s failed: %s", mid, ex)
-                    continue
-                if _inject(user.username, mime, folderValue=_folderBArg(leid), isRead=bool(ch.get("isRead"))):
-                    DB.session.add(O365Ledger(accountID=acct.ID, msgHash=h, graphMessageID=mid))
-                    total += 1
+                    pending.extend(_fetchMimes(access, new, _MIME_CONC))
+                except o365.O365AuthError:
+                    access = _freshAccess(acct, app, tok, force=True)
+                    pending.extend(_fetchMimes(access, new, _MIME_CONC))
+                while len(pending) >= _BATCH:
+                    total += _flushBatch(DB, O365Ledger, acct, user.username,
+                                         pending[:_BATCH], folderValue, seen)
+                    del pending[:_BATCH]
             if final:
                 finalDelta = final
+        if pending:
+            total += _flushBatch(DB, O365Ledger, acct, user.username, pending, folderValue, seen)
         if finalDelta and frow is not None:
             frow.deltaLink = finalDelta
             frow.lastSyncAt = _now()
