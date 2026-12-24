@@ -75,6 +75,20 @@ def _ipmSubtreeEID():
     return makeEidEx(1, PrivateFIDs.IPMSUBTREE)
 
 
+def _ropFolderEID(folderId):
+    """Normalise a pyexmdb folder id to the canonical rop-eid that gromox-mt2exm -B
+    resolves.
+
+    pyexmdb's createFolder/findFolder hand back a folder id whose GC counter is
+    left-shifted 16 bits relative to the standard eid_t that the gromox import tools
+    expect. Verified live (2026-12-24): a folder whose real counter is 0x40 comes back
+    as 0x400000000001 (gcToValue -> 0x400000); mt2exm -B needs makeEidEx(1, 0x40) =
+    0x4000000000000001. Passing the raw pyexmdb id makes mt2exm's allocate_message_id
+    RPC time out. Strip the extra 16 bits and rebuild the canonical eid."""
+    from tools.rop import makeEidEx, gcToValue
+    return makeEidEx(1, gcToValue(folderId) >> 16)
+
+
 def _findChild(exmdb, client, name, parentEID):
     try:
         res = client.findFolder(name, parentEID)
@@ -89,8 +103,9 @@ def _ensureFolder(exmdb, client, name, parentEID):
     eid = _findChild(exmdb, client, name, parentEID)
     if eid:
         return eid
-    # type 1 == FOLDER_GENERIC (mail); see cli/exmdb folderCreate
-    eid = client.createFolder(client.accountID, name, 1, "", parentEID)
+    # `container` is the IPF class STRING (not a numeric type); see cli/exmdb folderCreate.
+    # Requires client.accountID to be set (done in syncAccount) -> used as the domain arg.
+    eid = client.createFolder(client.accountID, name, "IPF.Note", "", parentEID)
     if not eid:
         raise RuntimeError("createFolder failed for '{}'".format(name))
     return eid
@@ -139,16 +154,14 @@ def _mapFolders(exmdb, client, acct, graphFolders):
 def _inject(username, mime, targetFolderEID=None, isRead=False):
     """Inject one RFC822 message into the user's store. Returns True on success.
 
-    Probed against the live binaries (2026-12-23):
+    Verified live against the deployed binaries (2026-12-24):
       * gromox-eml2mt takes a FILE argument (not stdin) and needs `--mail` for RFC822.
-      * gromox-mt2exm `-B <folderID>` places the (unanchored) message into that folder;
-        the folder must already exist (created in _mapFolders via pyexmdb). `-B` takes a
-        numeric/hex folder id, not a display name.
-      * No read/unread flag exists -> synced mail lands unread (Phase-2 refinement).
-    OPEN: verify mt2exm `-B` placement actually PERSISTS into the custom folder (it logs
-    "Created new message" but a CLI message-count read showed 0). If the first live sync
-    shows nothing in webmail, fall back to delivery mode: `gromox-mt2exm -u <user> -D
-    --skip-rules --skip-notif` (proven inbound path; lands in Inbox = merge mode)."""
+      * gromox-mt2exm `-B <folderEID>` places the (unanchored) message into that folder
+        and PERSISTS it (6/6 injected across distinct mirror folders). The folder must
+        already exist (created in _mapFolders via pyexmdb) and `targetFolderEID` MUST be
+        the canonical rop-eid from _ropFolderEID() -- a raw pyexmdb folder id is gc-shifted
+        and makes allocate_message_id time out.
+      * No read/unread flag is applied here -> synced mail lands unread (Phase-2)."""
     import tempfile
     tf = None
     try:
@@ -201,6 +214,7 @@ def syncAccount(acct):
 
     with Service("exmdb") as exmdb:
         client = exmdb.user(user)
+        client.accountID = user.ID        # _BoundClient needs this (createFolder domain arg)
         localEID = _mapFolders(exmdb, client, acct, graphFolders)
 
     total = 0
@@ -220,7 +234,7 @@ def syncAccount(acct):
                 except o365.O365Error as ex:
                     logger.warning("fetch MIME %s failed: %s", mid, ex)
                     continue
-                if _inject(user.username, mime, targetFolderEID=leid, isRead=ch.get("isRead")):
+                if _inject(user.username, mime, targetFolderEID=_ropFolderEID(leid), isRead=ch.get("isRead")):
                     DB.session.add(O365Ledger(accountID=acct.ID, msgHash=h, graphMessageID=mid))
                     total += 1
             if final:
