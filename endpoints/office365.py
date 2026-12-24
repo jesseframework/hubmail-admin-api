@@ -46,7 +46,8 @@ def _cfgRow(domainID, create=False):
     from orm.office365 import O365DomainConfig
     cfg = O365DomainConfig.query.filter(O365DomainConfig.domainID == domainID).first()
     if cfg is None and create:
-        cfg = O365DomainConfig(domainID=domainID)
+        cfg = O365DomainConfig({})
+        cfg.domainID = domainID
         DB.session.add(cfg)
     return cfg
 
@@ -123,7 +124,9 @@ def _upsertAccount(user, tok):
         upn = user.username
     acct = O365Account.query.filter(O365Account.userID == user.ID, O365Account.upn == upn).first()
     if acct is None:
-        acct = O365Account(userID=user.ID, upn=upn)
+        acct = O365Account({})
+        acct.userID = user.ID
+        acct.upn = upn
         DB.session.add(acct)
     acct.tenantID = tok.get("tid") or acct.tenantID or ""
     acct.tokenScope = tok.get("scope", "")
