@@ -120,7 +120,9 @@ def _mapFolders(exmdb, client, acct, graphFolders):
         row = O365Folder.query.filter(O365Folder.accountID == acct.ID,
                                       O365Folder.graphFolderID == gid).first()
         if row is None:
-            row = O365Folder(accountID=acct.ID, graphFolderID=gid)
+            row = O365Folder({})
+            row.accountID = acct.ID
+            row.graphFolderID = gid
             DB.session.add(row)
         row.displayName = f.get("displayName") or ""
         row.localFolderEID = str(eid)
