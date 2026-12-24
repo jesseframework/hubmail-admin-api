@@ -14,11 +14,14 @@ Per connected account, every pass:
 Run one pass:   python3 -m tools.o365sync --once
 Run as daemon:  python3 -m tools.o365sync --loop --interval 300
 
-INTEGRATION POINTS still to confirm against the DEPLOYED gromox binaries (probe like we
-did for `gromox-mbop` during the PST import — source is a blobless clone here):
-  * mt2exm per-message folder targeting + read/unread flag (see _inject).
-  * the worker image must carry BOTH the admin-api Python (ORM/pyexmdb) AND the gromox
-    tools (eml2mt/mt2exm), and reach exmdb. (Deployment/packaging decision.)
+INTEGRATION POINTS (resolved live against the deployed gromox binaries, 2026-12-24):
+  * folder placement: `gromox-mt2exm -B <folder id VALUE>` (== gcToValue of the pyexmdb
+    folder eid; see _folderBArg). Passing the eid dumps the message into Root -- the earlier
+    _ropFolderEID bug.
+  * read/unread: gromox-eml2mt never emits PR_MESSAGE_FLAGS, so we splice MSGFLAG_READ into
+    the '.mt' archive for already-read mail (see _patchReadFlag); unread mail is left as-is.
+  * the worker image carries BOTH the admin-api Python (ORM/pyexmdb) AND the gromox tools
+    (eml2mt/mt2exm) and reaches exmdb -- it runs as a supervisord program in the core image.
 """
 
 import logging
@@ -32,6 +35,15 @@ logger = logging.getLogger("o365sync")
 EML2MT = os.environ.get("GROMOX_EML2MT", "/usr/sbin/gromox-eml2mt")
 MT2EXM = os.environ.get("GROMOX_MT2EXM", "/usr/sbin/gromox-mt2exm")
 MIRROR_ROOT = "Office 365"
+
+# GXMT ('.mt') archive constants, used to stamp read-state on already-read mail; see
+# _patchReadFlag. gromox-eml2mt never emits PR_MESSAGE_FLAGS, so without this every synced
+# message lands unread.
+_GXMT_MAGIC = b"GXMT0005"
+_GXMT_OBJ_MESSAGE = 5            # MAPI_MESSAGE frame objtype
+_PR_MESSAGE_FLAGS = 0x0E070003  # PT_LONG
+_MSGFLAG_READ = 0x1
+_MSGFLAG_UNMODIFIED = 0x2
 
 
 # --- token ------------------------------------------------------------------
@@ -75,18 +87,18 @@ def _ipmSubtreeEID():
     return makeEidEx(1, PrivateFIDs.IPMSUBTREE)
 
 
-def _ropFolderEID(folderId):
-    """Normalise a pyexmdb folder id to the canonical rop-eid that gromox-mt2exm -B
-    resolves.
+def _folderBArg(folderEID):
+    """Return the argument for `gromox-mt2exm -B` that targets this folder.
 
-    pyexmdb's createFolder/findFolder hand back a folder id whose GC counter is
-    left-shifted 16 bits relative to the standard eid_t that the gromox import tools
-    expect. Verified live (2026-12-24): a folder whose real counter is 0x40 comes back
-    as 0x400000000001 (gcToValue -> 0x400000); mt2exm -B needs makeEidEx(1, 0x40) =
-    0x4000000000000001. Passing the raw pyexmdb id makes mt2exm's allocate_message_id
-    RPC time out. Strip the extra 16 bits and rebuild the canonical eid."""
-    from tools.rop import makeEidEx, gcToValue
-    return makeEidEx(1, gcToValue(folderId) >> 16)
+    mt2exm -B wants the folder's exmdb id VALUE (the global-counter value); it wraps that
+    into an eid_t(1, value) itself (gi_lookup_eid_any_way). pyexmdb's createFolder/findFolder
+    hand back the eid, so gcToValue() recovers the value. Verified live 2026-12-24: for a
+    folder whose sqlite folder_id is 0x420000, createFolder returns 0x420000000001 and
+    `-B 4325376` (== gcToValue -> 0x420000) files the message in that folder. Passing the eid
+    itself (the earlier _ropFolderEID bug) makes allocate_message_id RPC-fail or silently
+    dumps the message into the Root Container."""
+    from tools.rop import gcToValue
+    return gcToValue(folderEID)
 
 
 def _findChild(exmdb, client, name, parentEID):
@@ -151,33 +163,77 @@ def _mapFolders(exmdb, client, acct, graphFolders):
 
 # --- message injection (gromox-eml2mt | gromox-mt2exm) ----------------------
 
-def _inject(username, mime, targetFolderEID=None, isRead=False):
+def _patchReadFlag(mt):
+    """Splice PR_MESSAGE_FLAGS=(READ|UNMODIFIED) into the message frame of a GXMT ('.mt')
+    archive so gromox-mt2exm imports it as READ. gromox-eml2mt never emits PR_MESSAGE_FLAGS,
+    so mail otherwise imports unread; gromox folds MSGFLAG_READ into the store's
+    messages.read_state column. Verified live 2026-12-24 (read_state=1 for a patched message
+    vs 0 for an unpatched one). Returns the archive unchanged if it isn't a recognised
+    GXMT0005 stream -- fail-safe: the mail still imports, just unread.
+
+    Layout (doc/mtformat.rst): magic[8], splice u8, public u8, folder-map (u64 size + body),
+    namedprop-map (u64 size + body), then frames, each = u64 obj_size then obj_size bytes of
+    {objtype u32, nid u64, parent_type u32, parent_fid u64, MESSAGE_CONTENT...}. A
+    MESSAGE_CONTENT begins with its TPROPVAL_ARRAY u16 propcount. We insert one 8-byte
+    TAGGED_PROPVAL after the count and bump BOTH the propcount and the frame's obj_size."""
+    try:
+        if mt[:8] != _GXMT_MAGIC:
+            return mt
+        o = 8 + 1 + 1                                   # magic, splice u8, public u8
+        fm = int.from_bytes(mt[o:o+8], "little"); o += 8 + fm      # folder map
+        npz = int.from_bytes(mt[o:o+8], "little"); o += 8 + npz    # named-prop map
+        while o + 8 <= len(mt):
+            oszOff = o
+            osz = int.from_bytes(mt[o:o+8], "little"); o += 8
+            frame = o
+            objtype = int.from_bytes(mt[frame:frame+4], "little")
+            if objtype == _GXMT_OBJ_MESSAGE:
+                pc = frame + 4 + 8 + 4 + 8              # objtype, nid, parent_type, parent_fid
+                propcount = int.from_bytes(mt[pc:pc+2], "little")
+                pv = (_PR_MESSAGE_FLAGS.to_bytes(4, "little")
+                      + (_MSGFLAG_READ | _MSGFLAG_UNMODIFIED).to_bytes(4, "little"))
+                return (mt[:oszOff] + (osz + len(pv)).to_bytes(8, "little")
+                        + mt[oszOff+8:pc] + (propcount + 1).to_bytes(2, "little")
+                        + pv + mt[pc+2:])
+            o = frame + osz
+    except Exception as ex:
+        logger.warning("read-flag patch skipped: %s", ex)
+    return mt
+
+
+def _inject(username, mime, folderValue=None, isRead=False):
     """Inject one RFC822 message into the user's store. Returns True on success.
 
     Verified live against the deployed binaries (2026-12-24):
-      * gromox-eml2mt takes a FILE argument (not stdin) and needs `--mail` for RFC822.
-      * gromox-mt2exm `-B <folderEID>` places the (unanchored) message into that folder
-        and PERSISTS it (6/6 injected across distinct mirror folders). The folder must
-        already exist (created in _mapFolders via pyexmdb) and `targetFolderEID` MUST be
-        the canonical rop-eid from _ropFolderEID() -- a raw pyexmdb folder id is gc-shifted
-        and makes allocate_message_id time out.
-      * No read/unread flag is applied here -> synced mail lands unread (Phase-2)."""
+      * gromox-eml2mt takes a FILE argument (not stdin) and needs `--mail` for RFC822; it
+        emits a GXMT ('.mt') archive with the message UNANCHORED and no PR_MESSAGE_FLAGS.
+      * gromox-mt2exm `-B <folderValue>` files the unanchored message into the folder whose
+        exmdb id VALUE is <folderValue> (see _folderBArg; mt2exm wraps it into an eid itself).
+      * read/unread: for already-read mail we splice PR_MESSAGE_FLAGS|MSGFLAG_READ into the
+        archive (_patchReadFlag) so it imports read; unread mail is left as eml2mt emits it."""
     import tempfile
     tf = None
     try:
         with tempfile.NamedTemporaryFile(prefix="o365-", suffix=".eml", delete=False) as fh:
             fh.write(mime if isinstance(mime, (bytes, bytearray)) else mime.encode("utf-8"))
             tf = fh.name
-        p1 = subprocess.Popen([EML2MT, "--mail", tf], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        mt2exm_cmd = [MT2EXM, "-u", username]
-        if targetFolderEID:
-            mt2exm_cmd += ["-B", str(targetFolderEID)]
-        p2 = subprocess.Popen(mt2exm_cmd, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p1.stdout.close()
-        err2 = p2.communicate(timeout=180)[1]
-        p1.wait(timeout=180)
-        if p2.returncode != 0:
-            logger.warning("mt2exm failed for %s: %s", username, (err2 or b"")[:300])
+        try:
+            mt = subprocess.check_output([EML2MT, "--mail", tf], stderr=subprocess.PIPE, timeout=180)
+        except subprocess.CalledProcessError as ex:
+            logger.warning("eml2mt failed for %s: %s", username, (ex.stderr or b"")[:300])
+            return False
+        if not mt:
+            logger.warning("eml2mt produced an empty archive for %s", username)
+            return False
+        if isRead:
+            mt = _patchReadFlag(mt)
+        cmd = [MT2EXM, "-u", username]
+        if folderValue is not None:
+            cmd += ["-B", str(folderValue)]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        err = p.communicate(mt, timeout=180)[1]
+        if p.returncode != 0:
+            logger.warning("mt2exm failed for %s: %s", username, (err or b"")[:300])
             return False
         return True
     except Exception as ex:
@@ -234,7 +290,7 @@ def syncAccount(acct):
                 except o365.O365Error as ex:
                     logger.warning("fetch MIME %s failed: %s", mid, ex)
                     continue
-                if _inject(user.username, mime, targetFolderEID=_ropFolderEID(leid), isRead=ch.get("isRead")):
+                if _inject(user.username, mime, folderValue=_folderBArg(leid), isRead=bool(ch.get("isRead"))):
                     DB.session.add(O365Ledger(accountID=acct.ID, msgHash=h, graphMessageID=mid))
                     total += 1
             if final:
