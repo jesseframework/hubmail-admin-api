@@ -56,6 +56,13 @@ _MIME_CONC = int(os.environ.get("O365_MIME_CONCURRENCY", "8"))  # concurrent Gra
 _DELTA_PAGE = int(os.environ.get("O365_DELTA_PAGESIZE", "100")) # Graph delta maxpagesize
 _TOKEN_MAX_AGE = int(os.environ.get("O365_TOKEN_MAX_AGE", "2400"))  # refresh access token after Ns
 
+# Push lane (Graph change-notification subscriptions): new mail triggers a webhook -> the BFF
+# sets the account's dirty flag -> the daemon syncs it within _PUSH_POLL seconds (vs a full
+# delta sweep every O365_INTERVAL). _SUB_RENEW_WINDOW: renew a subscription this long before it
+# expires (Graph caps message subscriptions at ~2.9 days, so renew well inside that).
+_PUSH_POLL = int(os.environ.get("O365_PUSH_POLL", "15"))                   # dirty-scan cadence (s)
+_SUB_RENEW_WINDOW = int(os.environ.get("O365_SUB_RENEW_WINDOW", "86400"))  # renew if expiring within (s)
+
 
 # --- token ------------------------------------------------------------------
 
@@ -432,6 +439,67 @@ def _flushBatch(DB, Ledger, acct, username, batch, folderValue, seen):
     return done
 
 
+# --- push lane: change-notification subscription ----------------------------
+
+def _parseGraphTime(s):
+    """Parse a Graph expirationDateTime (ISO8601 UTC) to a naive-UTC datetime, matching the
+    _now() convention used for the TIMESTAMP columns. Returns None if unparseable."""
+    from datetime import datetime
+    if not s:
+        return None
+    s = s.replace("Z", "").split(".")[0].split("+")[0]
+    try:
+        return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        return None
+
+
+def _ensureSubscription(acct, access):
+    """Create or renew the account's Graph change-notification subscription (the push lane).
+
+    Best-effort and never fatal: any Graph/config failure is logged and retried on the next
+    sweep -- the delta poll remains the backstop. Runs at the END of a sync pass with the live
+    (just-refreshed) access token, so it also waits out a long first backfill before turning on
+    push. Graph validates the notifyURL synchronously, so the BFF endpoint must be live (it is,
+    once the webmail BFF carrying /api/o365/notifications is deployed)."""
+    from orm import DB
+    from tools import office365 as o365
+    import secrets
+    try:
+        notify = o365.notifyURL()
+    except o365.O365NotConfigured as ex:
+        logger.info("push lane off (%s); delta poll only", ex)
+        return
+    now = _now()
+    exp = acct.subscriptionExpiry
+    if acct.subscriptionID and exp is not None and (exp - now).total_seconds() > _SUB_RENEW_WINDOW:
+        return                                        # healthy and not near expiry
+    try:
+        if acct.subscriptionID:                       # try to renew the existing one first
+            try:
+                sub = o365.renewSubscription(access, acct.subscriptionID)
+                acct.subscriptionExpiry = _parseGraphTime(sub.get("expirationDateTime"))
+                DB.session.commit()
+                return
+            except o365.O365Throttled:
+                raise
+            except o365.O365Error as ex:              # gone/invalid -> drop and recreate below
+                logger.info("subscription %s renew failed (%s); recreating",
+                            acct.subscriptionID, str(ex)[:120])
+                acct.subscriptionID = None
+        state = acct.subscriptionState or secrets.token_urlsafe(24)
+        sub = o365.createSubscription(access, notify, state)
+        acct.subscriptionID = sub.get("id")
+        acct.subscriptionState = state
+        acct.subscriptionExpiry = _parseGraphTime(sub.get("expirationDateTime"))
+        DB.session.commit()
+        logger.info("push subscription active for %s (expires %s)", acct.upn, acct.subscriptionExpiry)
+    except o365.O365Throttled:
+        logger.info("throttled creating subscription for %s; retry next sweep", acct.upn)
+    except o365.O365Error as ex:
+        logger.warning("subscription ensure failed for %s: %s", acct.upn, str(ex)[:200])
+
+
 # --- per-account sync -------------------------------------------------------
 
 def syncAccount(acct):
@@ -506,6 +574,9 @@ def syncAccount(acct):
     acct.lastError = None
     acct.lastSyncAt = _now()
     DB.session.commit()
+    # Turn on / keep alive the push subscription (best-effort). After the first backfill this
+    # runs each pass, so new mail then arrives via webhook within seconds instead of a poll.
+    _ensureSubscription(acct, _freshAccess(acct, app, tok))
     logger.info("synced %s: %d new message(s)", acct.upn, total)
     return total
 
@@ -517,8 +588,30 @@ def _now():
 
 # --- pass + daemon ----------------------------------------------------------
 
-def syncOnce():
+def _runAccount(acct):
+    """Sync one account with the standard error handling, shared by the full sweep (syncOnce)
+    and the push-triggered dirty scan (syncDirty)."""
     from orm import DB
+    from tools import office365 as o365
+    try:
+        syncAccount(acct)
+    except o365.O365AuthError:
+        logger.warning("account %s needs re-auth; marked error", acct.upn)
+    except o365.O365Throttled as t:
+        logger.info("throttled on %s; backing off %ss", acct.upn, t.retryAfter)
+        time.sleep(min(t.retryAfter, 120))
+    except Exception:
+        logger.exception("sync failed for account %s", getattr(acct, "upn", "?"))
+        try:
+            acct.lastError = "sync error (see logs)"
+            DB.session.commit()
+        except Exception:
+            DB.session.rollback()
+
+
+def syncOnce():
+    """Backstop: full delta sweep of every connected account (also drives subscription
+    create/renew via syncAccount)."""
     from orm.office365 import O365Account
     from tools import office365 as o365
     if not o365.configured():
@@ -527,30 +620,50 @@ def syncOnce():
     accounts = O365Account.query.filter(O365Account.status == "connected").all()
     logger.info("o365 sync pass: %d connected account(s)", len(accounts))
     for acct in accounts:
-        try:
-            syncAccount(acct)
-        except o365.O365AuthError:
-            logger.warning("account %s needs re-auth; marked error", acct.upn)
-        except o365.O365Throttled as t:
-            logger.info("throttled on %s; backing off %ss", acct.upn, t.retryAfter)
-            time.sleep(min(t.retryAfter, 120))
-        except Exception:
-            logger.exception("sync failed for account %s", getattr(acct, "upn", "?"))
-            try:
-                acct.lastError = "sync error (see logs)"
-                DB.session.commit()
-            except Exception:
-                DB.session.rollback()
+        _runAccount(acct)
+
+
+def syncDirty():
+    """Push lane: sync only the accounts a Graph notification flagged (sync_requested_at set).
+    The flag is cleared BEFORE the sync (claimed), so a notification arriving mid-sync re-flags
+    the account and we catch it next tick -- a redundant delta pass is cheap and ledger-deduped.
+    Returns the number of accounts synced."""
+    from orm import DB
+    from orm.office365 import O365Account
+    from tools import office365 as o365
+    if not o365.configured():
+        return 0
+    accounts = O365Account.query.filter(O365Account.status == "connected",
+                                        O365Account.syncRequestedAt.isnot(None)).all()
+    for acct in accounts:
+        acct.syncRequestedAt = None            # claim; a notification during the sync re-sets it
+        DB.session.commit()
+        logger.info("push: new-mail notification for %s", acct.upn)
+        _runAccount(acct)
+    return len(accounts)
 
 
 def daemon(interval=300):
-    logger.info("o365 sync daemon starting (interval=%ss)", interval)
+    """Run continuously with two lanes:
+      * backstop -- a full delta sweep of every connected account every `interval` seconds
+        (catches anything a missed webhook dropped, and creates/renews subscriptions);
+      * push -- every _PUSH_POLL seconds, sync just the accounts a Graph change notification
+        flagged, so new mail lands within seconds instead of up to `interval`.
+    Single-threaded by design: the webhook endpoint only sets the dirty flag, so this process
+    is the sole injector and there is never a concurrent mt2exm. (A long first backfill blocks
+    the loop until it finishes; that's fine -- push is only needed once caught up.)"""
+    logger.info("o365 sync daemon starting (interval=%ss, push-poll=%ss)", interval, _PUSH_POLL)
+    last_full = 0.0
     while True:
         try:
-            syncOnce()
+            if time.time() - last_full >= interval:
+                syncOnce()
+                last_full = time.time()
+            else:
+                syncDirty()
         except Exception:
-            logger.exception("sync pass crashed")
-        time.sleep(interval)
+            logger.exception("sync loop crashed")
+        time.sleep(max(2, _PUSH_POLL))
 
 
 def _bootstrap():

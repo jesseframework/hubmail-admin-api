@@ -37,6 +37,16 @@ class O365Account(DataModel, DB.Base):
     createdAt = Column("created_at", TIMESTAMP, nullable=False, server_default="current_timestamp()")
     lastSyncAt = Column("last_sync_at", TIMESTAMP, nullable=True)
     lastError = Column("last_error", TEXT, nullable=True)
+    # --- push lane (Graph change-notification subscription) --------------------
+    # The "new mail" fast lane: a Graph subscription on the mailbox calls the webmail BFF the
+    # moment mail arrives; the BFF marks syncRequestedAt and the sync daemon picks it up within
+    # seconds (vs the delta-poll backstop). subscriptionState is a per-account random secret we
+    # set as the subscription's clientState and verify on every notification. None of these are
+    # exposed via the API (not in _dictmapping_).
+    subscriptionID = Column("subscription_id", VARCHAR(128), nullable=True)
+    subscriptionExpiry = Column("subscription_expiry", TIMESTAMP, nullable=True)
+    subscriptionState = Column("subscription_state", VARCHAR(64), nullable=True)
+    syncRequestedAt = Column("sync_requested_at", TIMESTAMP, nullable=True)
 
     user = relationship(Users)
     folders = relationship("O365Folder", cascade="all, delete-orphan", backref="account")

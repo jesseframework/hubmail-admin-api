@@ -5299,6 +5299,25 @@ paths:
           $ref: '#/components/responses/ServerError'
         '503':
           $ref: '#/components/responses/DatabaseError'
+  /office365/svc/notify:
+    post:
+      summary: (Internal) Graph change-notification sink (push lane); flags mailboxes to resync
+      operationId: svcOffice365Notify
+      tags: [Office365]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Notifications accepted
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
 
 components:
   securitySchemes:

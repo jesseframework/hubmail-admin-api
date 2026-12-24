@@ -37,6 +37,18 @@ CREATE TABLE IF NOT EXISTS `o365_account` (
   CONSTRAINT `fk_o365_account_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Push lane (Graph change-notification subscription) columns. Added after the initial
+-- release, so applied as idempotent ADD COLUMN IF NOT EXISTS (MariaDB 10.0.2+) against the
+-- existing o365_account table.
+ALTER TABLE `o365_account` ADD COLUMN IF NOT EXISTS `subscription_id`     VARCHAR(128) DEFAULT NULL;
+ALTER TABLE `o365_account` ADD COLUMN IF NOT EXISTS `subscription_expiry` TIMESTAMP NULL DEFAULT NULL;
+ALTER TABLE `o365_account` ADD COLUMN IF NOT EXISTS `subscription_state`  VARCHAR(64) DEFAULT NULL;
+ALTER TABLE `o365_account` ADD COLUMN IF NOT EXISTS `sync_requested_at`   TIMESTAMP NULL DEFAULT NULL;
+-- Find the account a Graph notification belongs to (keyed by subscription id).
+CREATE INDEX IF NOT EXISTS `ix_o365_account_sub` ON `o365_account` (`subscription_id`);
+-- The sync daemon's fast "dirty" scan.
+CREATE INDEX IF NOT EXISTS `ix_o365_account_dirty` ON `o365_account` (`sync_requested_at`);
+
 CREATE TABLE IF NOT EXISTS `o365_folder` (
   `id`               INT(10) UNSIGNED NOT NULL AUTO_INCREMENT,
   `account_id`       INT(10) UNSIGNED NOT NULL,

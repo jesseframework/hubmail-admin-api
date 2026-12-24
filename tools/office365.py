@@ -60,6 +60,7 @@ def _globalConf():
         "internalToken": "O365_INTERNAL_TOKEN",
         "scopes": "O365_SCOPES",
         "webmailURL": "O365_WEBMAIL_URL",
+        "notifyURL": "O365_NOTIFY_URL",
     }
     for key, env in envmap.items():
         if not conf.get(key):
@@ -79,6 +80,26 @@ def redirectURI():
     uri = _globalConf().get("redirectURI")
     if not uri:
         raise O365NotConfigured("office365.redirectURI is not configured")
+    return uri
+
+
+# Path the webmail BFF serves the Graph change-notification endpoint at (see server.mjs).
+NOTIFY_PATH = "/api/o365/notifications"
+
+
+def notifyURL():
+    """Public HTTPS URL Microsoft Graph calls for change notifications (the push lane).
+
+    Explicit `office365.notifyURL` / O365_NOTIFY_URL wins; otherwise derive it from the
+    redirect URI's origin + NOTIFY_PATH -- the BFF serves both on the same webmail host, so no
+    extra secret is needed. Graph requires https (localhost excepted, which we never use)."""
+    uri = _globalConf().get("notifyURL")
+    if not uri:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(redirectURI())           # raises O365NotConfigured if unset
+        uri = urlunsplit((parts.scheme, parts.netloc, NOTIFY_PATH, "", ""))
+    if not uri.lower().startswith("https://"):
+        raise O365NotConfigured("office365 notifyURL must be https")
     return uri
 
 
@@ -203,3 +224,57 @@ def iterMessageDelta(accessToken, folderID, deltaLink=None, pageSize=100):
 
 def messageMime(accessToken, messageID):
     return _graph(accessToken, "/me/messages/{}/$value".format(messageID), raw=True)
+
+
+# ---- Graph change-notification subscriptions (the "new mail" push lane) ------
+
+SUBSCRIBE_RESOURCE = "me/messages"      # fire for new mail ANYWHERE in the mailbox
+SUBSCRIBE_CHANGES = "created"           # v1: new mail only (read-state still flows via delta)
+SUB_MAX_MINUTES = 4230                  # Graph hard cap for message resources (~2.9 days)
+
+
+def _graphWrite(accessToken, method, path, body=None):
+    """POST/PATCH/DELETE against Graph (subscriptions). Same error mapping as _graph."""
+    h = {"Authorization": "Bearer " + accessToken, "Accept": "application/json"}
+    r = requests.request(method, GRAPH + path, headers=h, json=body, timeout=_TIMEOUT)
+    if r.status_code == 401:
+        raise O365AuthError("graph 401 on " + path)
+    if r.status_code in (429, 503):
+        raise O365Throttled(int(r.headers.get("Retry-After", "30") or 30))
+    if r.status_code >= 400:
+        raise O365Error("graph {} {} on {}: {}".format(method, r.status_code, path, (r.text or "")[:300]))
+    return r.json() if r.content else {}
+
+
+def _expiry(minutes):
+    from datetime import datetime, timedelta
+    mins = max(1, min(int(minutes), SUB_MAX_MINUTES))
+    return (datetime.utcnow() + timedelta(minutes=mins)).replace(microsecond=0).isoformat() + "Z"
+
+
+def createSubscription(accessToken, notifyUrl, clientState, minutes=SUB_MAX_MINUTES,
+                       resource=SUBSCRIBE_RESOURCE, changeType=SUBSCRIBE_CHANGES):
+    """Create a Graph change-notification subscription for the mailbox. Graph validates
+    notifyUrl SYNCHRONOUSLY (the endpoint must echo the validationToken within 10s), so the
+    BFF notify endpoint has to be live first; a failure here is retried next sweep. Returns
+    {id, expirationDateTime, ...}."""
+    body = {
+        "changeType": changeType,
+        "notificationUrl": notifyUrl,
+        "lifecycleNotificationUrl": notifyUrl,
+        "resource": resource,
+        "expirationDateTime": _expiry(minutes),
+        "clientState": clientState,
+    }
+    return _graphWrite(accessToken, "POST", "/subscriptions", body)
+
+
+def renewSubscription(accessToken, subscriptionID, minutes=SUB_MAX_MINUTES):
+    """Extend a subscription's expiry (PATCH). Returns the updated subscription dict."""
+    return _graphWrite(accessToken, "PATCH", "/subscriptions/" + subscriptionID,
+                       {"expirationDateTime": _expiry(minutes)})
+
+
+def deleteSubscription(accessToken, subscriptionID):
+    _graphWrite(accessToken, "DELETE", "/subscriptions/" + subscriptionID)
+    return True

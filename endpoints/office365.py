@@ -299,3 +299,39 @@ def o365SvcAccount(accountID):
             acct.lastError = None
     DB.session.commit()
     return jsonify(acct.fulldesc())
+
+
+@API.route(api.BaseRoute+"/office365/svc/notify", methods=["POST"])
+@secure(requireDB=True, requireAuth=False)
+def o365SvcNotify():
+    """Graph change-notification sink (the push lane). The webmail BFF validates nothing and
+    just forwards Microsoft's batch here (it has already 202'd Graph); we map each entry's
+    subscriptionId -> account, verify the clientState we set at subscribe time, and flag the
+    account for an immediate sync. Keyed by subscriptionId, so no X-Act-As -- just the shared
+    internal token. Returns fast (the daemon does the actual work)."""
+    if not _internalOK():
+        return jsonify(ok=False, message="unauthorized"), 401
+    from orm import DB
+    from orm.office365 import O365Account
+    data = request.get_json(silent=True) or {}
+    marked = 0
+    for it in (data.get("value") or []):
+        sid = it.get("subscriptionId")
+        if not sid:
+            continue
+        acct = O365Account.query.filter(O365Account.subscriptionID == sid).first()
+        if acct is None:
+            continue
+        # Reject spoofed/stale notifications: clientState must match what we stored at subscribe.
+        if acct.subscriptionState and it.get("clientState") != acct.subscriptionState:
+            continue
+        life = it.get("lifecycleEvent")
+        if life == "subscriptionRemoved":
+            acct.subscriptionID = None            # recreate on the next sweep
+            acct.subscriptionExpiry = None
+        # notification (no lifecycleEvent) or missed/reauthorizationRequired -> resync; the
+        # next pass also renews/recreates the subscription and refreshes the token.
+        acct.syncRequestedAt = datetime.utcnow()
+        marked += 1
+    DB.session.commit()
+    return jsonify(ok=True, marked=marked)
