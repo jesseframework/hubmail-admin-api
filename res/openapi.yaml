@@ -5318,6 +5318,25 @@ paths:
           $ref: '#/components/responses/ServerError'
         '503':
           $ref: '#/components/responses/DatabaseError'
+  /office365/svc/reverse:
+    post:
+      summary: (Internal) Reverse lane; enqueue a webmail action to write back to O365
+      operationId: svcOffice365Reverse
+      tags: [Office365]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Reverse op accepted
+        '400':
+          $ref: '#/components/responses/InvalidRequest'
+        '500':
+          $ref: '#/components/responses/ServerError'
+        '503':
+          $ref: '#/components/responses/DatabaseError'
 
 components:
   securitySchemes:

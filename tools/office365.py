@@ -27,6 +27,10 @@ from tools.config import Config
 
 GRAPH = "https://graph.microsoft.com/v1.0"
 DEFAULT_SCOPES = "offline_access openid profile email User.Read Mail.Read"
+# Reverse sync (writing HubMail changes back to O365) needs read+write. Switching an org to
+# these scopes requires the user to RECONNECT (an existing Mail.Read refresh token will not be
+# upgraded in place). Per-org scopes live in O365DomainConfig.scopes; this is the suggested value.
+REVERSE_SCOPES = "offline_access openid profile email User.Read Mail.ReadWrite"
 _TIMEOUT = 45
 
 
@@ -224,6 +228,59 @@ def iterMessageDelta(accessToken, folderID, deltaLink=None, pageSize=100):
 
 def messageMime(accessToken, messageID):
     return _graph(accessToken, "/me/messages/{}/$value".format(messageID), raw=True)
+
+
+# ---- reverse sync: write local HubMail changes back to Office365 (HubMail -> Graph) ----
+# These need the delegated **Mail.ReadWrite** scope (DEFAULT_SCOPES is read-only). An account
+# whose token was consented for Mail.Read only will get a Graph 403 here -> the caller marks the
+# reverse op failed; the user must reconnect once the org's Entra app adds Mail.ReadWrite.
+#
+# Correlation: the idempotency ledger never stored the local<->graph message id link
+# (O365Ledger.localMID is always NULL), so reverse ops identify a message by its RFC822
+# Message-ID (internetMessageId) -- present in every injected MIME, readable via EWS by the
+# webmail BFF, and filterable in Graph. findMessageIDByInternetID() resolves it to the opaque
+# Graph message id the write endpoints need.
+
+def findMessageIDByInternetID(accessToken, internetMessageID):
+    """Resolve an RFC822 Message-ID (e.g. "<abc@contoso.com>") to the Graph message id, or None.
+
+    Graph stores the header verbatim incl. angle brackets; $filter needs it single-quoted with
+    any embedded single quote doubled. Returns the first match (Message-IDs are practically
+    unique); None if the message isn't in the O365 mailbox (e.g. it originated in HubMail)."""
+    if not internetMessageID:
+        return None
+    val = "'" + internetMessageID.replace("'", "''") + "'"
+    page = _graph(accessToken, "/me/messages",
+                  params={"$filter": "internetMessageId eq " + val, "$select": "id", "$top": "1"})
+    vals = page.get("value") or []
+    return vals[0]["id"] if vals else None
+
+
+def setMessageRead(accessToken, messageID, isRead):
+    """Mark a message read/unread in Office365 (PATCH isRead)."""
+    return _graphWrite(accessToken, "PATCH", "/me/messages/" + messageID, {"isRead": bool(isRead)})
+
+
+def setMessageFlag(accessToken, messageID, flagged):
+    """Flag / unflag a message in Office365 (PATCH followupFlag)."""
+    status = "flagged" if flagged else "notFlagged"
+    return _graphWrite(accessToken, "PATCH", "/me/messages/" + messageID, {"flag": {"flagStatus": status}})
+
+
+def moveMessage(accessToken, messageID, destinationID):
+    """Move a message to another Graph mailFolder. destinationID is a Graph folder id or a
+    well-known name ("deleteditems", "archive", "inbox", ...). Returns the moved message (its id
+    CHANGES after a move -- callers that keep a mapping must update it)."""
+    return _graphWrite(accessToken, "POST", "/me/messages/{}/move".format(messageID),
+                       {"destinationId": destinationID})
+
+
+def deleteMessage(accessToken, messageID, hard=False):
+    """Delete a message. Default = soft (move to Deleted Items, recoverable, mirrors a webmail
+    trash); hard=True issues a Graph DELETE (irrecoverable)."""
+    if hard:
+        return _graphWrite(accessToken, "DELETE", "/me/messages/" + messageID)
+    return moveMessage(accessToken, messageID, "deleteditems")
 
 
 # ---- Graph change-notification subscriptions (the "new mail" push lane) ------

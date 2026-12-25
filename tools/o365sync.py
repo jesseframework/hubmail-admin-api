@@ -63,6 +63,11 @@ _TOKEN_MAX_AGE = int(os.environ.get("O365_TOKEN_MAX_AGE", "2400"))  # refresh ac
 _PUSH_POLL = int(os.environ.get("O365_PUSH_POLL", "15"))                   # dirty-scan cadence (s)
 _SUB_RENEW_WINDOW = int(os.environ.get("O365_SUB_RENEW_WINDOW", "86400"))  # renew if expiring within (s)
 
+# Reverse lane (HubMail -> Graph write-back): drain this many queued ops per account per tick,
+# and give up on a single op after this many transient failures (then mark it 'failed').
+_REVERSE_BATCH = int(os.environ.get("O365_REVERSE_BATCH", "50"))
+_REVERSE_MAX_ATTEMPTS = int(os.environ.get("O365_REVERSE_MAX_ATTEMPTS", "5"))
+
 
 # --- token ------------------------------------------------------------------
 
@@ -643,6 +648,130 @@ def syncDirty():
     return len(accounts)
 
 
+# --- reverse lane: write queued HubMail actions back to O365 ----------------
+
+class _ReverseSkip(Exception):
+    """A reverse op that can never succeed (message not in O365, destination unmapped, unknown
+    op) -- mark it 'failed' with the reason and do NOT retry."""
+
+
+def _resolveDestFolder(acct, destName):
+    """Map a move destination (the folder's display name, sent by the BFF) to a Graph folder id
+    via the O365Folder mirror map. Falls back to a Graph well-known name. Returns None if the
+    name is unmapped or ambiguous (v1 keys on display name; see the design doc's move caveat)."""
+    if not destName:
+        return None
+    from orm.office365 import O365Folder
+    WELL_KNOWN = {"inbox", "archive", "deleteditems", "sentitems", "drafts", "junkemail"}
+    rows = (O365Folder.query
+            .filter(O365Folder.accountID == acct.ID, O365Folder.displayName == destName)
+            .all())
+    if len(rows) == 1 and rows[0].graphFolderID:
+        return rows[0].graphFolderID
+    if destName.lower() in WELL_KNOWN:
+        return destName.lower()
+    return None
+
+
+def _applyReverse(access, acct, op):
+    """Apply one reverse op to O365 via Graph. Raises _ReverseSkip (terminal), O365AuthError
+    (scope/consent), O365Throttled, or O365Error (transient)."""
+    import json
+    from tools import office365 as o365
+    args = json.loads(op.args or "{}")
+    gid = o365.findMessageIDByInternetID(access, op.internetMessageID)
+    if not gid:
+        raise _ReverseSkip("message not found in O365 mailbox")
+    if op.op == "read":
+        o365.setMessageRead(access, gid, bool(args.get("isRead", True)))
+    elif op.op == "flag":
+        o365.setMessageFlag(access, gid, bool(args.get("flagged", True)))
+    elif op.op == "delete":
+        o365.deleteMessage(access, gid, hard=False)          # soft -> Deleted Items
+    elif op.op == "move":
+        dest = _resolveDestFolder(acct, args.get("destFolder"))
+        if not dest:
+            raise _ReverseSkip("destination folder not mapped: {!r}".format(args.get("destFolder")))
+        o365.moveMessage(access, gid, dest)
+    else:
+        raise _ReverseSkip("unknown op: " + str(op.op))
+
+
+def drainReverse():
+    """Reverse lane: apply queued HubMail webmail actions (o365_reverse_op) back to O365 via
+    Graph. One access token per account; bounded retries; never raises into the daemon loop.
+    Reverse writes touch only Graph (never the local store or the ledger), so there is no new
+    concurrency with the injector and no echo loop (forward sync skips ledgered messages).
+    Returns the number of ops applied."""
+    from orm import DB
+    from orm.office365 import O365Account, O365ReverseOp
+    from orm.users import Users
+    from tools import office365 as o365
+    if not o365.configured():
+        return 0
+    acctIDs = [a for (a,) in DB.session.query(O365ReverseOp.accountID)
+               .filter(O365ReverseOp.status == "pending").distinct().all()]
+    applied = 0
+    for aid in acctIDs:
+        acct = O365Account.query.filter(O365Account.ID == aid).first()
+        if acct is None or acct.status == "disconnected":
+            continue
+        ops = (O365ReverseOp.query
+               .filter(O365ReverseOp.accountID == aid, O365ReverseOp.status == "pending")
+               .order_by(O365ReverseOp.ID.asc()).limit(_REVERSE_BATCH).all())
+        if not ops:
+            continue
+        user = Users.query.filter(Users.ID == acct.userID).first()
+        app = _appForUser(user) if user else None
+        if app is None:
+            for op in ops:
+                op.attempts += 1
+                op.lastError = "domain Office365 app not configured"
+                if op.attempts >= _REVERSE_MAX_ATTEMPTS:
+                    op.status = "failed"
+            DB.session.commit()
+            continue
+        try:
+            access = _accessToken(acct, app)                 # may flip acct->error, raises O365AuthError
+        except o365.O365AuthError:
+            for op in ops:                                   # keep pending (a reconnect picks them up), but bound
+                op.attempts += 1
+                op.lastError = "reconnect required (token refresh failed)"
+                if op.attempts >= _REVERSE_MAX_ATTEMPTS:
+                    op.status = "failed"
+            DB.session.commit()
+            continue
+        for op in ops:
+            try:
+                _applyReverse(access, acct, op)
+                op.status, op.lastError = "done", None
+                applied += 1
+            except _ReverseSkip as ex:
+                op.status, op.lastError = "failed", str(ex)[:250]   # terminal, no retry
+            except o365.O365Throttled:
+                DB.session.commit()                          # back off; the rest stay pending
+                return applied
+            except o365.O365AuthError as ex:
+                # 401 mid-drain = the access token went stale; stop this account now and retry next
+                # tick with a fresh token. (A missing-scope write returns 403 -> O365Error below, which
+                # exhausts attempts and marks the op failed: the user must reconnect with Mail.ReadWrite.)
+                op.attempts += 1
+                op.lastError = "write auth error (stale token / reconnect): " + str(ex)[:180]
+                if op.attempts >= _REVERSE_MAX_ATTEMPTS:
+                    op.status = "failed"
+                DB.session.commit()
+                break
+            except o365.O365Error as ex:
+                op.attempts += 1
+                op.lastError = str(ex)[:250]
+                if op.attempts >= _REVERSE_MAX_ATTEMPTS:
+                    op.status = "failed"
+        DB.session.commit()
+    if applied:
+        logger.info("reverse sync: applied %d op(s)", applied)
+    return applied
+
+
 def daemon(interval=300):
     """Run continuously with two lanes:
       * backstop -- a full delta sweep of every connected account every `interval` seconds
@@ -661,6 +790,7 @@ def daemon(interval=300):
                 last_full = time.time()
             else:
                 syncDirty()
+            drainReverse()          # push queued HubMail actions back to O365 (cheap no-op when empty)
         except Exception:
             logger.exception("sync loop crashed")
         time.sleep(max(2, _PUSH_POLL))

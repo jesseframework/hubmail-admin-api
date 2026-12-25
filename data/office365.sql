@@ -71,3 +71,21 @@ CREATE TABLE IF NOT EXISTS `o365_ledger` (
   PRIMARY KEY (`account_id`,`msg_hash`),
   CONSTRAINT `fk_o365_ledger_acct` FOREIGN KEY (`account_id`) REFERENCES `o365_account` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Reverse sync (HubMail -> Graph): queued user actions in webmail to write back to O365.
+-- The webmail BFF enqueues one row per action; the sync daemon drains pending rows.
+CREATE TABLE IF NOT EXISTS `o365_reverse_op` (
+  `id`                  INT(10) UNSIGNED NOT NULL AUTO_INCREMENT,
+  `account_id`          INT(10) UNSIGNED NOT NULL,
+  `internet_message_id` VARCHAR(512) NOT NULL DEFAULT '', -- RFC822 Message-ID (correlation key)
+  `op`                  ENUM('read','flag','delete','move') NOT NULL,
+  `args`                TEXT DEFAULT NULL,                 -- JSON, op-specific
+  `status`              ENUM('pending','done','failed') NOT NULL DEFAULT 'pending',
+  `attempts`            INT(10) UNSIGNED NOT NULL DEFAULT 0,
+  `last_error`          TEXT DEFAULT NULL,
+  `created_at`          TIMESTAMP NOT NULL DEFAULT current_timestamp(),
+  `updated_at`          TIMESTAMP NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `ix_o365_revop_drain` (`status`,`account_id`),     -- the daemon's pending-op scan
+  CONSTRAINT `fk_o365_revop_acct` FOREIGN KEY (`account_id`) REFERENCES `o365_account` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

@@ -335,3 +335,41 @@ def o365SvcNotify():
         marked += 1
     DB.session.commit()
     return jsonify(ok=True, marked=marked)
+
+
+@API.route(api.BaseRoute+"/office365/svc/reverse", methods=["POST"])
+@secure(requireDB=True, requireAuth=False)
+def o365SvcReverse():
+    """Reverse lane: the webmail BFF enqueues a user action (mark read/flag/trash/move) to be
+    written back to the user's O365 mailbox. Fire-and-forget -- we only queue it (the sync
+    daemon drains o365_reverse_op) and return at once. Correlation is by RFC822
+    internetMessageId (the ledger stores no local<->graph id link). One row per non-disconnected
+    account of the acting user (usually exactly one); the drain resolves the message per mailbox
+    and skips any account that doesn't hold it.
+
+    Always returns HTTP 200 with an `ok` flag (like svc/oauth/exchange) -- the shipped
+    openapi.yaml declares only 200 for the svc ops, so a 401/202 would fail response validation
+    and surface as 500."""
+    import json as _json
+    from orm import DB
+    from orm.office365 import O365Account, O365ReverseOp
+    user = _svcUser()
+    if user is None:
+        return jsonify(ok=False, message="unauthorized"), 200
+    data = request.get_json(silent=True) or {}
+    imid = (data.get("internetMessageId") or "").strip()
+    op = data.get("op")
+    if not imid or op not in ("read", "flag", "delete", "move"):
+        return jsonify(ok=False, message="bad request"), 200
+    args = data.get("args")
+    if not isinstance(args, dict):
+        args = {}
+    accts = O365Account.query.filter(O365Account.userID == user.ID,
+                                     O365Account.status != "disconnected").all()
+    queued = 0
+    for acct in accts:
+        DB.session.add(O365ReverseOp(accountID=acct.ID, internetMessageID=imid[:512],
+                                     op=op, args=_json.dumps(args), status="pending"))
+        queued += 1
+    DB.session.commit()
+    return jsonify(ok=True, queued=queued)

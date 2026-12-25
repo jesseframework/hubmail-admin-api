@@ -109,6 +109,31 @@ class O365Ledger(DB.Base):
         return hashlib.sha256(graphMessageID.encode("utf-8")).hexdigest()
 
 
+class O365ReverseOp(DB.Base):
+    """Reverse-sync queue: a user's action in HubMail webmail (mark read, flag, trash, move)
+    that must be written back to their Office365 mailbox via Graph.
+
+    The webmail BFF enqueues one row per action (fast, fire-and-forget); the sync daemon drains
+    pending rows -- resolving the message by its RFC822 internetMessageId (the ledger has no
+    local<->graph id link) and applying the Graph write. Kept as a plain DB.Base (internal, never
+    serialized), so a kwargs constructor is fine (unlike the DataModel subclasses)."""
+    __tablename__ = "o365_reverse_op"
+
+    ID = Column("id", INTEGER(10, unsigned=True), nullable=False, primary_key=True)
+    accountID = Column("account_id", INTEGER(10, unsigned=True),
+                       ForeignKey(O365Account.ID, ondelete="cascade"), nullable=False)
+    internetMessageID = Column("internet_message_id", VARCHAR(512), nullable=False, server_default="")
+    op = Column("op", ENUM("read", "flag", "delete", "move"), nullable=False)
+    args = Column("args", TEXT, nullable=True)                 # JSON blob, op-specific
+    status = Column("status", ENUM("pending", "done", "failed"), nullable=False,
+                    server_default="pending")
+    attempts = Column("attempts", INTEGER(10, unsigned=True), nullable=False, server_default="0")
+    lastError = Column("last_error", TEXT, nullable=True)
+    createdAt = Column("created_at", TIMESTAMP, nullable=False, server_default="current_timestamp()")
+    updatedAt = Column("updated_at", TIMESTAMP, nullable=False, server_default="current_timestamp()",
+                       onupdate=func.current_timestamp())
+
+
 class O365DomainConfig(DataModel, DB.Base):
     """Per-organization (per-HubMail-domain) BYO Entra app. The org's domain admin enters
     their own clientID/clientSecret/tenantID in admin-web; each org's O365 sync runs against
